@@ -599,15 +599,23 @@ mod tests {
         Some(size)
     }
 
+    // Without a real display, macOS and Windows have no enumerated modes and
+    // fit() returns the same maximum for both viewers. Supply fitted sizes there.
+    fn viewer_size(s: &AppState, c: &Arc<Client>, (w, h): (u32, u32)) {
+        #[cfg(target_os = "linux")]
+        handle_text(s, c, &format!("sz,{w},{h}"), &mut Default::default());
+        #[cfg(not(target_os = "linux"))]
+        s.hub.request_size(c, (w, h));
+    }
+
     #[test]
     fn two_viewers_of_different_sizes_settle_on_one_size() {
         let (s, hub, a, b) = two_viewers();
-        let mut rtts = Default::default();
         let want = |c: &Arc<Client>| {
             if c.id == a.id {
-                "sz,1000,800"
+                (1000, 800)
             } else {
-                "sz,1400,900"
+                (1400, 900)
             }
         };
         // Every resize sends each viewer a new hello, and each viewer answers with its
@@ -617,8 +625,8 @@ mod tests {
         let (mut first, mut second) = (a.clone(), b.clone());
         let mut resizes = Vec::new();
         for _ in 0..6 {
-            handle_text(&s, &first, want(&first), &mut rtts);
-            handle_text(&s, &second, want(&second), &mut rtts);
+            viewer_size(&s, &first, want(&first));
+            viewer_size(&s, &second, want(&second));
             if let Some(size) = apply_resize(&hub) {
                 resizes.push(size);
                 (first, second) = if size == (1400, 900) {
@@ -638,26 +646,24 @@ mod tests {
     #[test]
     fn a_second_viewer_watches_until_it_acts_on_the_desktop() {
         let (s, hub, a, b) = two_viewers();
-        let mut rtts = Default::default();
-        handle_text(&s, &a, "sz,1000,800", &mut rtts);
+        viewer_size(&s, &a, (1000, 800));
         assert_eq!(apply_resize(&hub), Some((1000, 800)));
-        handle_text(&s, &b, "sz,1400,900", &mut rtts);
+        viewer_size(&s, &b, (1400, 900));
         assert_eq!(apply_resize(&hub), None, "a second viewer only watches");
         // It moves the pointer: the desktop fits the window of whoever is using it.
-        handle_text(&s, &b, "m,10,20", &mut rtts);
+        handle_text(&s, &b, "m,10,20", &mut Default::default());
         assert_eq!(apply_resize(&hub), Some((1400, 900)));
         // Both answer the new hello; the first viewer now only watches.
-        handle_text(&s, &a, "sz,1000,800", &mut rtts);
-        handle_text(&s, &b, "sz,1400,900", &mut rtts);
+        viewer_size(&s, &a, (1000, 800));
+        viewer_size(&s, &b, (1400, 900));
         assert_eq!(apply_resize(&hub), None);
     }
 
     #[test]
     fn when_the_viewer_that_sizes_the_desktop_leaves_the_next_one_does() {
         let (s, hub, a, b) = two_viewers();
-        let mut rtts = Default::default();
-        handle_text(&s, &a, "sz,1000,800", &mut rtts);
-        handle_text(&s, &b, "sz,1400,900", &mut rtts);
+        viewer_size(&s, &a, (1000, 800));
+        viewer_size(&s, &b, (1400, 900));
         assert_eq!(apply_resize(&hub), Some((1000, 800)));
         hub.remove_client(a.id);
         assert_eq!(apply_resize(&hub), Some((1400, 900)));
