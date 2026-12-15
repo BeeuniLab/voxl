@@ -5,7 +5,7 @@ apt-get update -qq
 apt-get install -y --no-install-recommends libx264-164 libyuv0 libopus0 libpulse0 libxcb1 xvfb curl ca-certificates
 ldd /dist/voxl
 if ldd /dist/voxl | grep -q 'not found'; then exit 1; fi
-/dist/voxl --version | grep -F '0.3.3-beeuni.1'
+/dist/voxl --version | grep -F '0.4.1-beeuni.1'
 /dist/voxl --help | grep -F 'Beeuni Computer'
 Xvfb :99 -screen 0 1280x720x24 -shmem >/tmp/xvfb.log 2>&1 &
 display_pid=$!

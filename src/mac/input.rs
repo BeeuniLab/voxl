@@ -34,6 +34,8 @@ pub enum InputEvent {
     /// Remote clipboard update, ordered with the key events around it.
     Clipboard(super::desktop::ClipContent),
     ReleaseAll,
+    /// Finish queued input on its original geometry before selecting another display.
+    DisplayBarrier(mpsc::Sender<()>),
     /// Release everything before exit.
     Shutdown,
 }
@@ -334,6 +336,10 @@ impl Injector {
                 }
             }
             InputEvent::ReleaseAll | InputEvent::Shutdown => self.release_all(),
+            InputEvent::DisplayBarrier(done) => {
+                self.release_all();
+                let _ = done.send(());
+            }
         }
     }
 
@@ -464,6 +470,8 @@ pub fn spawn(
         .name("input".into())
         .spawn(move || {
             while let Ok(first) = rx.recv() {
+                // The lock screen doesn't take a typed password until the display is awake.
+                super::wake_display();
                 let mut pending_move: Option<(i32, i32)> = None;
                 let handle =
                     |inj: &mut Injector, ev: InputEvent, pm: &mut Option<(i32, i32)>| match ev {

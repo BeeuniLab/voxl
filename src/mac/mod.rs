@@ -21,6 +21,7 @@ pub mod stream;
 use ffi::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// The captured display and how its points map to the desktop pixels voxl streams.
 #[derive(Clone, Copy, Debug)]
@@ -46,27 +47,40 @@ struct Settings {
     display: u32,
     /// Fixed pixels per point (--capture-scale), or None for automatic.
     scale: Option<f64>,
+    explicit_scale: bool,
+    resize_scale: Option<f64>,
     max_pixels: f64,
     fps: u32,
+    show_cursor: bool,
 }
 
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
     display: 0,
     scale: None,
+    explicit_scale: false,
+    resize_scale: None,
     max_pixels: 2560.0 * 1600.0,
     fps: 60,
+    show_cursor: false,
 });
 
 /// Reads the macOS options and checks the privacy permissions voxl needs.
 pub fn init(a: &HashMap<String, String>) {
-    let display = pick_display(a.get("display").map(|s| s.as_str()));
+    let display = awake_display(a.get("display").map(|s| s.as_str()));
+    let read_only = crate::truthy(a.get("read-only"), false);
+    let show_cursor = crate::truthy(a.get("show-cursor"), read_only);
     {
         let mut s = SETTINGS.lock();
         s.display = display;
+        s.show_cursor = show_cursor;
         s.scale = a
             .get("capture-scale")
             .and_then(|v| v.parse().ok())
             .filter(|&v: &f64| v > 0.0);
+        s.explicit_scale = s.scale.is_some();
+        s.resize_scale = a
+            .get("resize-scale")
+            .and_then(|v| v.rsplit('-').next()?.trim().parse().ok());
         if let Some(px) = a.get("max-capture-pixels").and_then(|v| v.parse().ok()) {
             s.max_pixels = px;
         }
@@ -142,6 +156,52 @@ fn pick_display(arg: Option<&str>) -> u32 {
     }
 }
 
+/// The display to capture, as `pick_display`, woken first if it's asleep. ScreenCaptureKit
+/// can't capture a sleeping display, so voxl would exit, and under launchd start and exit
+/// again until something else woke the display. It's given 30 s, and may come back
+/// under a new ID, so the display is picked again after each try.
+fn awake_display(arg: Option<&str>) -> u32 {
+    let mut display = pick_display(arg);
+    // Without Screen Recording nothing can be captured, awake or not; init says so.
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        return display;
+    }
+    for _ in 0..30 {
+        let Err(e) = stream::shareable_display(display) else {
+            break;
+        };
+        log::warn!("{e}; waking the display");
+        wake_display();
+        std::thread::sleep(Duration::from_secs(1));
+        display = pick_display(arg);
+    }
+    display
+}
+
+/// Declares a local user active, as `caffeinate -u` does: a sleeping display turns on
+/// (at the lock screen, if it locked) and its idle timer starts again, so it still
+/// sleeps after the usual idle time (30 s at the lock screen). At most once a second.
+pub fn wake_display() {
+    // When it was last called and the assertion it took, which later calls renew.
+    static LAST: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+    let mut last = LAST.lock();
+    if last.0.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    last.0 = Some(Instant::now());
+    let name = objc2_core_foundation::CFString::from_static_str("voxl");
+    let r = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            &*name as *const _ as CFStringRef,
+            kIOPMUserActiveLocal,
+            &mut last.1,
+        )
+    };
+    if r != 0 {
+        log::warn!("declaring user activity failed: {r:#x}");
+    }
+}
+
 pub fn active_displays() -> Vec<u32> {
     let mut ids = [0u32; 16];
     let mut n = 0u32;
@@ -157,8 +217,68 @@ pub fn display() -> u32 {
     SETTINGS.lock().display
 }
 
+pub struct DisplayRequest {
+    pub id: u32,
+    pub sender: std::sync::mpsc::Sender<input::InputEvent>,
+    pub ready: std::sync::mpsc::Receiver<()>,
+}
+
+pub fn request_display(hub: &crate::hub::Hub, id: u32, client: u64) -> Result<bool, String> {
+    if !active_displays().contains(&id) {
+        return Err("display is no longer connected".into());
+    }
+    if id == display() {
+        return Ok(false);
+    }
+    let mut pending = hub.display_req.lock();
+    let request = hub
+        .pause_display_input(id, client)
+        .ok_or("display switch already in progress")?;
+    *pending = Some(request);
+    hub.wake();
+    Ok(true)
+}
+
+pub fn select_display(id: u32) -> Result<(), String> {
+    if !active_displays().contains(&id) {
+        return Err("display is no longer connected".into());
+    }
+    let bounds = unsafe { CGDisplayBounds(id) };
+    let mut s = SETTINGS.lock();
+    s.display = id;
+    if !s.explicit_scale {
+        s.scale = Some(auto_scale(
+            bounds.size.width,
+            bounds.size.height,
+            native_scale(id),
+            s.max_pixels,
+        ));
+    }
+    Ok(())
+}
+
+pub fn display_info() -> serde_json::Value {
+    let displays: Vec<_> = active_displays()
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let suffix = if unsafe { CGDisplayIsMain(id) } != 0 {
+                " · Main"
+            } else {
+                ""
+            };
+            serde_json::json!({ "id": id, "name": format!("Display {}{suffix}", i + 1) })
+        })
+        .collect();
+    serde_json::json!({ "selected": display(), "available": displays })
+}
+
 pub fn fps() -> u32 {
     SETTINGS.lock().fps
+}
+
+pub fn show_cursor() -> bool {
+    SETTINGS.lock().show_cursor
 }
 
 /// Pixels per point for a `w`x`h`-point desktop whose panel has `native` pixels per
@@ -203,6 +323,11 @@ pub fn capture_scale() -> f64 {
     scale()
 }
 
+pub fn resize_scale() -> f64 {
+    let s = SETTINGS.lock();
+    s.resize_scale.or(s.scale).unwrap_or(1.0)
+}
+
 /// Streamed size of `display`.
 pub fn capture_size(display: u32) -> (u32, u32) {
     let b = unsafe { CGDisplayBounds(display) };
@@ -215,5 +340,30 @@ fn prompt_accessibility() {
         let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
         let opts = CFDictionary::from_slices(&[&*key], &[CFBoolean::new(true)]);
         AXIsProcessTrustedWithOptions(&*opts as *const _ as *const std::ffi::c_void);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_cursor_default_and_flags() {
+        let mut a = HashMap::new();
+        init(&a);
+        assert!(!show_cursor());
+
+        a.insert("show-cursor".into(), "true".into());
+        init(&a);
+        assert!(show_cursor());
+
+        a.clear();
+        a.insert("read-only".into(), "true".into());
+        init(&a);
+        assert!(show_cursor());
+
+        a.insert("show-cursor".into(), "false".into());
+        init(&a);
+        assert!(!show_cursor());
     }
 }

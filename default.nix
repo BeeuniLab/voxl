@@ -12,7 +12,7 @@
 }:
 rustPlatform.buildRustPackage {
   pname = "voxl";
-  version = "0.3.3";
+  version = "0.4.1-beeuni.1";
 
   src = lib.fileset.toSource {
     root = ./.;
@@ -42,7 +42,8 @@ rustPlatform.buildRustPackage {
   '';
 
   buildInputs = [
-    x264
+    # x264 patched to skip the macroblocks voxl's damage map marks unchanged.
+    (import ./x264.nix {inherit x264;})
     libyuv
     libopus
     libpulseaudio

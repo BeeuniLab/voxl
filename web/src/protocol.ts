@@ -25,6 +25,7 @@ export const Bin = {
 export type Stripe = [y: number, h: number];
 
 export interface FilesConfig {
+	drop?: boolean;
 	upload: boolean;
 	download: boolean;
 	/** Folder (relative to the shared root) the panel opens and uploads into. */
@@ -45,6 +46,8 @@ export interface Hello {
 	readOnly?: boolean;
 	/** Dynamic resolution: desktop pixels per CSS pixel of the viewer's window. */
 	resize?: { scale: number };
+	/** macOS: one shared display, selected by its CoreGraphics ID. */
+	displays?: { selected: number; available: { id: number; name: string }[] };
 }
 
 /** JSON text messages from the server. */
@@ -70,6 +73,7 @@ export const cmd = {
 	mic: (on: boolean) => `mi,${on ? 1 : 0}`,
 	/** Ask for a desktop of this size (dynamic resolution). */
 	resize: (w: number, h: number) => `sz,${w},${h}`,
+	display: (id: number) => `ds,${id}`,
 	keyframe: 'kf',
 	pong: (sent: number) => `po,${sent}`,
 } as const;

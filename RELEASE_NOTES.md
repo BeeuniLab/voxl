@@ -1,4 +1,4 @@
-Beeuni VOXL includes the 0.3.3 updates: Windows support in the source, viewer login, Host/Origin checks, a configurable favicon, file handling fixes, and capture and streaming improvements.
+Beeuni VOXL 0.4.1-beeuni.1 adds X11 file drag and drop, trackpad improvements and TLS support. The active viewer controls desktop resolution so that background viewers do not repeatedly resize the desktop.
 
 These binaries target Linux amd64 and arm64 on Ubuntu 24.04. They retain the Beeuni title and icon. Native x264, libyuv, Opus, PulseAudio and XCB libraries are required.
 

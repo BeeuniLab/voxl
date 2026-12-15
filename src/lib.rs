@@ -5,7 +5,7 @@
 //! `tembo voxl`) embed the server the same way.
 
 mod access;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pulseaudio"))]
 mod audio;
 #[cfg(target_os = "linux")]
 mod capture;
@@ -15,6 +15,8 @@ mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod encoder;
+#[cfg(target_os = "linux")]
+mod file_drop;
 mod files;
 mod help;
 mod hub;
@@ -29,10 +31,13 @@ mod record;
 #[cfg(target_os = "linux")]
 mod screen;
 mod server;
+mod tls;
 mod video;
 mod wait;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod xdnd;
 
 // The macOS and Windows backends provide the same modules with the same interfaces.
 #[cfg(target_os = "macos")]
@@ -72,7 +77,7 @@ fn range_max(v: Option<&String>, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-fn truthy(v: Option<&String>, default: bool) -> bool {
+pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
     v.map(|s| matches!(s.as_str(), "true" | "1" | "yes" | "on"))
         .unwrap_or(default)
 }
@@ -143,6 +148,8 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or(4) as u32;
     let vcfg = video::VideoConfig {
         display: display.clone(),
+        #[cfg(target_os = "macos")]
+        enable_resize: truthy(a.get("enable-resize"), false) && !truthy(a.get("read-only"), false),
         fps: range_max(a.get("framerate"), 60.0) as u32,
         preset: a
             .get("preset")
@@ -181,6 +188,11 @@ async fn serve(a: HashMap<String, String>) {
         to_client: matches!(clip, "true" | "out"),
     };
     let audio_on = truthy(a.get("audio-enabled"), true);
+    #[cfg(all(target_os = "linux", not(feature = "pulseaudio")))]
+    let audio_on = audio_on && {
+        log::info!("desktop audio off: this voxl was built without PulseAudio");
+        false
+    };
 
     let hub = hub::Hub::new();
     // --read-only: the viewer watches the desktop, it does not drive it. Only the
@@ -254,6 +266,7 @@ async fn serve(a: HashMap<String, String>) {
         Ok(tx) => *hub.input.lock() = Some(tx),
         Err(e) => log::error!("input init failed: {e}"),
     }
+    #[cfg(any(not(target_os = "linux"), feature = "pulseaudio"))]
     if audio_on {
         let dev = a
             .get("audio-device-name")
@@ -276,6 +289,8 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or_else(|| "/".into());
     let root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.into());
     let files = std::sync::Arc::new(files::Files {
+        #[cfg(target_os = "linux")]
+        drops: Default::default(),
         root,
         // Uploading writes to the desktop, so a read-only viewer does not get it.
         upload: !read_only && transfers.split(',').any(|t| t.trim() == "upload"),
@@ -321,7 +336,7 @@ async fn serve(a: HashMap<String, String>) {
         }
         extra.insert(
             "files".into(),
-            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir}),
+            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": cfg!(target_os = "linux") && files.upload}),
         );
         if resize_on {
             extra.insert(
@@ -341,8 +356,10 @@ async fn serve(a: HashMap<String, String>) {
         audio: audio_on,
         epoch: Instant::now(),
         files,
+        #[cfg(target_os = "linux")]
+        display,
         mic,
-        resize: resize_on,
+        resize: enable_resize && !read_only,
         read_only,
         // GET /screenshot, /record; --max-record-seconds caps a recording's length.
         recorder: record::Recorder::new(
@@ -374,15 +391,44 @@ async fn serve(a: HashMap<String, String>) {
     // Added last, so it runs first: a request for the wrong host or from another site's
     // page is turned away before the login is asked for.
     let app = app.layer(axum::middleware::from_fn_with_state(access, access::check));
+    // HTTPS (see tls.rs). A self-signed certificate names this machine, the bound address
+    // and the --allowed-hosts names.
+    let tls = {
+        let mut names = vec!["localhost".to_string(), "127.0.0.1".into(), "::1".into()];
+        for v in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(h) = std::env::var(v) {
+                names.push(h.to_ascii_lowercase());
+            }
+        }
+        if !matches!(
+            addr.as_str(),
+            "0.0.0.0" | "::" | "127.0.0.1" | "::1" | "localhost"
+        ) {
+            names.push(addr.clone());
+        }
+        for h in a.get("allowed-hosts").map_or("", |s| s.as_str()).split(',') {
+            let h = h.trim();
+            if !h.is_empty() && h != "*" {
+                names.push(
+                    h.strip_prefix('.')
+                        .map_or(h.to_string(), |d| format!("*.{d}")),
+                );
+            }
+        }
+        names.sort();
+        names.dedup();
+        tls::from_args(&a, names)
+    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let listener = tokio::net::TcpListener::bind((addr.as_str(), port))
         .await
         .expect("bind");
-    log::info!("listening on http://{addr}:{port}");
+    log::info!("listening on {scheme}://{addr}:{port}");
     // Where to point a browser on this machine.
     let page = match addr.as_str() {
-        "0.0.0.0" | "::" => format!("http://localhost:{port}/"),
-        a if a.contains(':') => format!("http://[{a}]:{port}/"),
-        a => format!("http://{a}:{port}/"),
+        "0.0.0.0" | "::" => format!("{scheme}://localhost:{port}/"),
+        a if a.contains(':') => format!("{scheme}://[{a}]:{port}/"),
+        a => format!("{scheme}://{a}:{port}/"),
     };
     match &login {
         Some((l, true)) => log::info!(
@@ -394,10 +440,6 @@ async fn serve(a: HashMap<String, String>) {
         ),
         None => log::info!("login off (--enable-basic-auth=false): anyone who reaches {page} can use this desktop"),
     }
-    use axum::serve::ListenerExt;
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
     let shutdown_hub = hub.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -415,6 +457,13 @@ async fn serve(a: HashMap<String, String>) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         std::process::exit(0);
+    });
+    if let Some(config) = tls {
+        return tls::serve(listener, app, config).await;
+    }
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
 }

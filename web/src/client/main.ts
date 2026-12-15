@@ -14,6 +14,7 @@ import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
+import { createZoom } from './zoom';
 
 /**
  * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests
@@ -25,7 +26,10 @@ import { createVideo } from './video';
 const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po']);
 
 function blocksInput(app: App, command: string): boolean {
-	return app.readOnly && !READ_ONLY_COMMANDS.has(command.split(',')[0]);
+	return (
+		(app.readOnly || !app.desk.w) &&
+		!READ_ONLY_COMMANDS.has(command.split(',')[0])
+	);
 }
 
 function main() {
@@ -63,7 +67,7 @@ function main() {
 		},
 		sendBin: (type, bytes) => {
 			// The server drops every binary message from read-only viewers.
-			if (app.readOnly) return;
+			if (app.readOnly || !app.desk.w) return;
 			const msg = new Uint8Array(bytes.byteLength + 1);
 			msg[0] = type;
 			msg.set(bytes, 1);
@@ -81,10 +85,14 @@ function main() {
 	};
 
 	const cursor = createCursor(app);
+	const zoom = createZoom(app);
 	const useVideo =
 		params.get('present') !== 'canvas' &&
 		typeof MediaStreamTrackGenerator !== 'undefined';
-	const video = createVideo(app, canvas, useVideo, cursor.apply);
+	const video = createVideo(app, canvas, useVideo, () => {
+		cursor.apply();
+		zoom.fit();
+	});
 	const clipboard = createClipboard(app);
 	const audio = createAudio(app);
 	// Browsers only allow audio and clipboard writes after a user gesture.
@@ -92,9 +100,9 @@ function main() {
 		audio.start();
 		clipboard.flush();
 	};
-	setupPointer(app, onInteract);
+	const pointer = setupPointer(app, zoom, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
-	setupToolbar(app, video.layout);
+	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
 	const files = createFiles(app);
 	const mic = createMic(app);
 	const resize = createResize(app);
@@ -141,11 +149,13 @@ function main() {
 				video.layout();
 				files.setup(m.files);
 				mic.setup(!!m.mic && !app.readOnly);
+				updateDisplays(m.displays);
 				resize.setup(m.resize);
 				statusEl.style.display = 'none';
 				break;
 			case 'status':
 				if (m.s === 'closed') {
+					app.desk.w = 0;
 					mic.stop();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';

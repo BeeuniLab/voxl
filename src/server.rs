@@ -18,11 +18,13 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    #[cfg(target_os = "linux")]
+    pub display: Option<String>,
     pub audio: bool,
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
     pub mic: Option<std::sync::mpsc::Sender<crate::mic::MicMsg>>,
-    /// Clients may resize the desktop to their window (--enable-resize).
+    /// Resizing was enabled; hub.resize_max tracks the current display's capability.
     pub resize: bool,
     /// Viewers only watch: input, clipboard writes and the microphone are refused (--read-only).
     pub read_only: bool,
@@ -148,8 +150,15 @@ pub fn router(state: AppState) -> Router {
     let wait_routes = Router::new()
         .route("/wait", get(crate::wait::wait))
         .with_state(state.hub.clone());
-    Router::new()
-        .route("/", get(index))
+    let app = Router::new();
+    #[cfg(target_os = "linux")]
+    let app = app
+        .route(
+            "/files/drop/start",
+            axum::routing::post(crate::file_drop::start),
+        )
+        .route("/files/drop", axum::routing::post(crate::file_drop::finish));
+    app.route("/", get(index))
         .route("/index.html", get(index))
         .route("/client.js", bundled!("client.js"))
         .route("/worker.js", bundled!("worker.js"))
@@ -212,8 +221,20 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
-    let client = s.hub.add_client(tx);
+    let client = {
+        // New connections must not receive the old geometry during a display change.
+        #[cfg(target_os = "macos")]
+        let input = s.hub.input.lock();
+        #[cfg(target_os = "macos")]
+        if input.is_none() && s.hub.input_floor.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        s.hub.add_client(tx)
+    };
     log::info!("client {} connected", client.id);
+    // A viewer arriving at a dimmed Mac sees its screen, as a local user would.
+    #[cfg(target_os = "macos")]
+    crate::mac::wake_display();
     client.send(Out::Text(s.hub.hello()));
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
@@ -260,11 +281,11 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             Message::Binary(_) if s.read_only => {}
             // 0x11: clipboard image (PNG) pasted on the client.
             Message::Binary(b) if b.first() == Some(&0x11) && b.len() > 1 => {
-                if let Some(tx) = s.hub.input.lock().as_ref() {
-                    let _ = tx.send(InputEvent::Clipboard(crate::desktop::ClipContent::Image(
-                        b[1..].to_vec(),
-                    )));
-                }
+                send_input(
+                    &s.hub,
+                    &client,
+                    InputEvent::Clipboard(crate::desktop::ClipContent::Image(b[1..].to_vec())),
+                );
             }
             // 0x12: microphone Opus packet, 0x13: microphone PCM (s16le mono 48 kHz).
             Message::Binary(b) if matches!(b.first(), Some(0x12 | 0x13)) && b.len() > 1 => {
@@ -283,9 +304,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     }
     pinger.abort();
     writer.abort();
-    if let Some(tx) = s.hub.input.lock().as_ref() {
-        let _ = tx.send(InputEvent::ReleaseAll);
-    }
+    send_input(&s.hub, &client, InputEvent::ReleaseAll);
     if let Some(tx) = &s.mic {
         let _ = tx.send(crate::mic::MicMsg::Stop(client.id));
     }
@@ -295,6 +314,19 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
 
 fn num<T: std::str::FromStr>(it: &mut std::str::Split<'_, char>) -> Option<T> {
     it.next()?.trim().parse().ok()
+}
+
+fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
+    let input = hub.input.lock();
+    #[cfg(target_os = "macos")]
+    if client.id < hub.input_floor.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = client;
+    if let Some(tx) = input.as_ref() {
+        let _ = tx.send(event);
+    }
 }
 
 /// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
@@ -314,13 +346,25 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
     if s.resize && matches!(cmd, "m" | "b" | "s" | "sp" | "k") {
         s.hub.take_size(c);
     }
-    let input = |ev: InputEvent| {
-        if let Some(tx) = s.hub.input.lock().as_ref() {
-            let _ = tx.send(ev);
-        }
-    };
+    let input = |ev| send_input(&s.hub, c, ev);
     let mut it = rest.split(',');
     match cmd {
+        #[cfg(target_os = "macos")]
+        "ds" => {
+            if let Ok(id) = rest.parse() {
+                match crate::mac::request_display(&s.hub, id, c.id) {
+                    Ok(true) => {}
+                    result => {
+                        if let Err(e) = result {
+                            log::warn!("display switch: {e}");
+                        }
+                        c.needs_keyframe.store(true, Ordering::Relaxed);
+                        c.send(Out::Text(s.hub.hello()));
+                        s.hub.wake();
+                    }
+                }
+            }
+        }
         "a" => {
             if let Some(id) = num::<u32>(&mut it) {
                 c.on_ack(id);
@@ -386,6 +430,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         // Applied when this viewer owns the size (`Hub::request_size`); the video
         // thread applies it.
         "sz" if s.resize => {
+            #[cfg(target_os = "macos")]
+            let input = s.hub.input.lock();
+            #[cfg(target_os = "macos")]
+            if input.is_none() || c.id < s.hub.input_floor.load(Ordering::Relaxed) {
+                return;
+            }
             if let (Some(w), Some(h), Some(max)) = (
                 num::<u32>(&mut it),
                 num::<u32>(&mut it),
@@ -437,6 +487,7 @@ mod tests {
         "sz,640,480",
         "kf",
         "po,1",
+        "ds,4294967295",
     ];
 
     /// Sends every command to a server that has input, a microphone and resizing wired
@@ -451,9 +502,13 @@ mod tests {
         let (mic_tx, mic_rx) = std::sync::mpsc::channel();
         let s = AppState {
             hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
             audio: true,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {
+                #[cfg(target_os = "linux")]
+                drops: Default::default(),
                 root: std::env::temp_dir(),
                 upload: false,
                 download: false,
@@ -510,9 +565,13 @@ mod tests {
         *hub.input.lock() = Some(input_tx);
         let s = AppState {
             hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
             audio: false,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {
+                #[cfg(target_os = "linux")]
+                drops: Default::default(),
                 root: std::env::temp_dir(),
                 upload: false,
                 download: false,
@@ -620,5 +679,56 @@ mod tests {
         assert!(favicon(Some(dir.join("icon.txt").to_str().unwrap())).is_err());
         assert!(favicon(Some(dir.join("missing.ico").to_str().unwrap())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn display_switch_drains_input_and_retires_old_connections() {
+        let hub = Hub::new();
+        let (sender, events) = std::sync::mpsc::channel();
+        *hub.input.lock() = Some(sender);
+        let (out, _messages) = mpsc::unbounded_channel();
+        let old = hub.add_client(out);
+        send_input(&hub, &old, InputEvent::Move { x: 1, y: 2 });
+        let request = hub.pause_display_input(20, old.id).unwrap();
+        assert!(
+            hub.clients.lock().is_empty(),
+            "old subscriptions were not retired"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(InputEvent::Move { x: 1, y: 2 })
+        ));
+        let InputEvent::DisplayBarrier(done) = events.try_recv().unwrap() else {
+            panic!("missing input barrier")
+        };
+        send_input(
+            &hub,
+            &old,
+            InputEvent::Key {
+                keysym: 65,
+                down: true,
+            },
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "input entered while capture was changing"
+        );
+        done.send(()).unwrap();
+        request.ready.recv().unwrap();
+        *hub.input.lock() = Some(request.sender);
+        send_input(&hub, &old, InputEvent::Move { x: 100, y: 200 });
+        assert!(
+            events.try_recv().is_err(),
+            "an old connection used the new geometry"
+        );
+        assert!(hub.pause_display_input(30, old.id).is_none());
+        let (out, _messages) = mpsc::unbounded_channel();
+        let fresh = hub.add_client(out);
+        send_input(&hub, &fresh, InputEvent::Move { x: 3, y: 4 });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(InputEvent::Move { x: 3, y: 4 })
+        ));
     }
 }
